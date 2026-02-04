@@ -10,17 +10,26 @@
 import io
 import logging
 import os.path
+import time
 import urllib.parse
+from http.client import IncompleteRead
 
 try:
     import requests
 except ImportError:
     MISSING_DEPS = True
 
+try:
+    from urllib3.exceptions import ProtocolError
+except ImportError:
+    ProtocolError = IncompleteRead
+
 from smart_open import bytebuffer, constants
 import smart_open.utils
 
 DEFAULT_BUFFER_SIZE = 128 * 1024
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_RETRY_TIMEOUT = 3
 SCHEMES = ('http', 'https')
 
 logger = logging.getLogger(__name__)
@@ -50,7 +59,8 @@ def open_uri(uri, mode, transport_params):
 
 
 def open(uri, mode, kerberos=False, user=None, password=None, cert=None,
-         headers=None, timeout=None, session=None, buffer_size=DEFAULT_BUFFER_SIZE):
+         headers=None, timeout=None, session=None, buffer_size=DEFAULT_BUFFER_SIZE,
+         max_retries=DEFAULT_MAX_RETRIES, retry_timeout=DEFAULT_RETRY_TIMEOUT):
     """Implement streamed reader from a web site.
 
     Supports Kerberos and Basic HTTP authentication.
@@ -78,6 +88,10 @@ def open(uri, mode, kerberos=False, user=None, password=None, cert=None,
         Can be used for OAuth2 clients.
     buffer_size: int, optional
         The buffer size to use when performing I/O.
+    max_retries: int, optional
+        The maximum number of times to attempt to reopen an interrupted connection
+    retry_timeout: float, optional
+        How long to wait before trying to reopen an interrupted connection
 
     Note
     ----
@@ -90,6 +104,7 @@ def open(uri, mode, kerberos=False, user=None, password=None, cert=None,
             uri, mode, buffer_size=buffer_size, kerberos=kerberos,
             user=user, password=password, cert=cert,
             headers=headers, session=session, timeout=timeout,
+            max_retries=max_retries, retry_timeout=retry_timeout,
         )
         fobj.name = os.path.basename(urllib.parse.urlparse(uri).path)
         return fobj
@@ -217,7 +232,8 @@ class SeekableBufferedInputBase(BufferedInputBase):
 
     def __init__(self, url, mode='r', buffer_size=DEFAULT_BUFFER_SIZE,
                  kerberos=False, user=None, password=None, cert=None,
-                 headers=None, session=None, timeout=None):
+                 headers=None, session=None, timeout=None,
+                 max_retries=3, retry_timeout=3.0):
         """
         If Kerberos is True, will attempt to use the local Kerberos credentials.
         If cert is set, will try to use a client certificate
@@ -226,6 +242,8 @@ class SeekableBufferedInputBase(BufferedInputBase):
         If none of those are set, will connect unauthenticated.
         """
         super().__init__(url, mode, buffer_size, kerberos, user, password, cert, headers, session, timeout)
+        self.max_retries = max_retries
+        self.retry_timeout = retry_timeout
         self.content_length = int(self.response.headers.get("Content-Length", -1))
         #
         # We assume the HTTP stream is seekable unless the server explicitly
@@ -280,6 +298,40 @@ class SeekableBufferedInputBase(BufferedInputBase):
                 self.response = None
 
         return self._current_pos
+
+    def read(self, size=-1):
+        """
+        Mimics the read call to a filehandle object.
+
+        Will retry if the connection is interrupted.
+        """
+        if not self.seekable() or self.max_retries is None or self.max_retries < 1:
+            return super(SeekableBufferedInputBase, self).read(size)
+
+        retries = 0
+        last_error = None
+        while retries <= self.max_retries:
+            try:
+                return super().read(size)
+            except (ProtocolError, IncompleteRead) as e:
+                if retries >= self.max_retries:
+                    raise
+
+                retries += 1
+                last_error = e
+                if self.retry_timeout is not None and self.retry_timeout > 0:
+                    logger.warning("Connection failed ({}), retrying in {}s (attempt {}/{})".format(
+                        e, self.retry_timeout, retries, self.max_retries
+                    ))
+                    time.sleep(self.retry_timeout)
+                else:
+                    logger.warning("Connection failed ({}), retrying (attempt {}/{})".format(
+                        e, retries, self.max_retries
+                    ))
+                self.seek(self._current_pos)
+
+        if last_error is not None:
+            raise last_error
 
     def tell(self):
         return self._current_pos
